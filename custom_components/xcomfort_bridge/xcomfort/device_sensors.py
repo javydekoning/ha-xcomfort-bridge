@@ -157,6 +157,24 @@ _TEMPERATURE_INVALID_INFO_CODES = {
 }
 
 
+def parse_temperature_info(info: list[dict]) -> tuple[bool, float | None]:
+    """Return (found, temperature °C) from a device info[] array.
+
+    `found` is False when the array carries no temperature-related entry
+    at all, so callers can keep the last known reading on partial updates.
+    """
+    by_code = {str(item.get("text")): item for item in info}
+    for code in _TEMPERATURE_INFO_CODES:
+        if code in by_code:
+            try:
+                return True, float(by_code[code].get("value"))
+            except (TypeError, ValueError):
+                return True, None
+    if _TEMPERATURE_INVALID_INFO_CODES & by_code.keys():
+        return True, None
+    return False, None
+
+
 class TemperatureSensor(BridgeDevice):
     """Temperature sensor channel (component type 23, device type 410).
 
@@ -173,26 +191,9 @@ class TemperatureSensor(BridgeDevice):
         self.payload = payload
         self.temperature: float | None = None
 
-    def _parse_temperature(self, info: list[dict]) -> tuple[bool, float | None]:
-        """Return (found, temperature) from an info[] array.
-
-        `found` is False when the array carries no temperature-related
-        entry at all, so partial updates keep the last known reading.
-        """
-        by_code = {str(item.get("text")): item for item in info}
-        for code in _TEMPERATURE_INFO_CODES:
-            if code in by_code:
-                try:
-                    return True, float(by_code[code].get("value"))
-                except (TypeError, ValueError):
-                    return True, None
-        if _TEMPERATURE_INVALID_INFO_CODES & by_code.keys():
-            return True, None
-        return False, None
-
     def handle_state(self, payload):
         """Handle temperature sensor state updates."""
-        found, temperature = self._parse_temperature(payload.get("info") or [])
+        found, temperature = parse_temperature_info(payload.get("info") or [])
         if found:
             self.temperature = temperature
 
@@ -203,3 +204,133 @@ class TemperatureSensor(BridgeDevice):
             payload,
         )
         self.state.on_next(self.temperature)
+
+
+_WIND_SPEED_INFO_CODE = str(DeviceStateUpdateText.WIND_SPEED)
+_RAIN_INFO_CODE = str(DeviceStateUpdateText.RAIN)
+_NO_RAIN_INFO_CODE = str(DeviceStateUpdateText.NO_RAIN)
+_BRIGHTNESS_INFO_CODE = str(DeviceStateUpdateText.BRIGHTNESS)
+# bType: which brightness sensor the bridge uses as the main reading.
+_BRIGHTNESS_TYPES = {1: 0, 2: 1, 3: 2}  # left, middle, right → index
+
+
+def _parse_float(value) -> float | None:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_brightness(value) -> list[float]:
+    """Parse a 1243 brightness value into lux readings.
+
+    The bridge reports the three light sensors as e.g. "212, 300, 242 Lux"
+    (left, middle, right). Like the app, delete commas (which also strips
+    thousands separators such as "1,212") and split on whitespace, keeping
+    the numeric tokens.
+    """
+    if not isinstance(value, str):
+        value = "" if value is None else str(value)
+    readings = []
+    for token in value.replace(",", "").split():
+        reading = _parse_float(token)
+        if reading is not None:
+            readings.append(reading)
+    return readings
+
+
+class WeatherStation(BridgeDevice):
+    """Weather station channel (component type 90, device type 510).
+
+    Hardware: CWSA-04/01. All readings arrive in the channel's info[]
+    array; each one keeps its last value when an update omits it:
+
+    - 1222: temperature in °C, e.g. "-1.5"
+    - 1240: wind speed in m/s, e.g. "0.0"
+    - 1241 / 1242: raining / not raining (no value)
+    - 1243: brightness in lux for the left, middle and right light
+      sensors, e.g. "212, 300, 242 Lux"
+
+    The device payload's bType (1-3) selects which light sensor the bridge
+    treats as the main brightness. Signal lives on the component and is
+    exposed by the generic diagnostic sensors.
+    """
+
+    def __init__(self, bridge, device_id, name, comp_id, payload):
+        """Initialize weather station device."""
+        BridgeDevice.__init__(self, bridge, device_id, name, comp_id)
+        self.payload = payload
+        self.temperature: float | None = None
+        self.wind_speed: float | None = None
+        self.is_raining: bool | None = None
+        self.brightness: list[float] = []
+        self.brightness_type = payload.get("bType")
+
+    def _brightness_at(self, index: int) -> float | None:
+        if len(self.brightness) == len(_BRIGHTNESS_TYPES):
+            return self.brightness[index]
+        return None
+
+    @property
+    def brightness_left(self) -> float | None:
+        """Return the left light sensor reading in lux."""
+        return self._brightness_at(0)
+
+    @property
+    def brightness_middle(self) -> float | None:
+        """Return the middle light sensor reading in lux."""
+        return self._brightness_at(1)
+
+    @property
+    def brightness_right(self) -> float | None:
+        """Return the right light sensor reading in lux."""
+        return self._brightness_at(2)
+
+    @property
+    def brightness_main(self) -> float | None:
+        """Return the main brightness in lux.
+
+        The sensor selected by bType when all three are reported; the only
+        reading if just one is reported; otherwise the brightest.
+        """
+        if not self.brightness:
+            return None
+        if len(self.brightness) == 1:
+            return self.brightness[0]
+        index = _BRIGHTNESS_TYPES.get(self.brightness_type)
+        if index is not None and index < len(self.brightness):
+            return self.brightness[index]
+        return max(self.brightness)
+
+    def handle_state(self, payload):
+        """Handle weather station state updates."""
+        if "bType" in payload:
+            self.brightness_type = payload["bType"]
+
+        info = payload.get("info") or []
+        found, temperature = parse_temperature_info(info)
+        if found:
+            self.temperature = temperature
+
+        for item in info:
+            code = str(item.get("text"))
+            if code == _WIND_SPEED_INFO_CODE:
+                self.wind_speed = _parse_float(item.get("value"))
+            elif code == _RAIN_INFO_CODE:
+                self.is_raining = True
+            elif code == _NO_RAIN_INFO_CODE:
+                self.is_raining = False
+            elif code == _BRIGHTNESS_INFO_CODE:
+                self.brightness = parse_brightness(item.get("value"))
+
+        _LOGGER.debug(
+            "Weather station %s state update: temp=%s wind=%s rain=%s "
+            "brightness=%s (payload: %s)",
+            self.name,
+            self.temperature,
+            self.wind_speed,
+            self.is_raining,
+            self.brightness,
+            payload,
+        )
+        self.state.on_next(self)

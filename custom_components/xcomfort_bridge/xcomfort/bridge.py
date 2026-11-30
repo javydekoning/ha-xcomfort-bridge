@@ -25,6 +25,7 @@ from .devices import (
     Shade,
     TemperatureSensor,
     WaterSensor,
+    WeatherStation,
     WindowSensor,
 )
 
@@ -474,6 +475,10 @@ class Bridge:
         if dev_type == DeviceTypes.WATER_SENSOR:
             _LOGGER.debug("Creating WaterSensor device")
             return WaterSensor(self, device_id, name, comp_id, payload)
+
+        if dev_type == DeviceTypes.WEATHER_STATION:
+            _LOGGER.debug("Creating WeatherStation device")
+            return WeatherStation(self, device_id, name, comp_id, payload)
 
         if dev_type == DeviceTypes.TEMP_SENSOR:
             # Only standalone temperature sensor components (CTEU-02/01).

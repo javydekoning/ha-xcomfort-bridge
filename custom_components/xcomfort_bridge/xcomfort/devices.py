@@ -20,6 +20,7 @@ from .device_sensors import (
     MotionSensor,
     TemperatureSensor,
     WaterSensor,
+    WeatherStation,
     WindowSensor,
 )
 from .device_shade import Shade
@@ -59,5 +60,6 @@ __all__ = [
     "SwitchState",
     "TemperatureSensor",
     "WaterSensor",
+    "WeatherStation",
     "WindowSensor",
 ]

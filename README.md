@@ -22,6 +22,7 @@ Eaton xComfort integration with Home Assistant. Note that you need the **xComfor
 | Water Sensor                    | [CWGA-0D/01](https://github.com/javydekoning/ha-xcomfort-bridge/pull/168)   | YES    | YES        |
 | Binary Input Battery            | [CBEU-02/02](https://github.com/javydekoning/ha-xcomfort-bridge/pull/169)   | YES    | YES        |
 | Temperature Input (battery)     | [CTEU-02/01](https://github.com/javydekoning/ha-xcomfort-bridge/issues/170) | YES    | YES        |
+| Weather Station                 | [CWSA-04/01](https://github.com/javydekoning/ha-xcomfort-bridge/issues/112) | NO     | YES        |
 
 **CSAP-01/F5-12E** is not reporting power consumption frequently enough to be reliable. Recommend to use Shelly or similar instead.
 
