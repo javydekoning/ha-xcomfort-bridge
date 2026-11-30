@@ -1,10 +1,11 @@
 ---
 # Publishes a GitHub pre-release for a pull request once all CI workflows
-# pass, so the change can be installed and tested through HACS.
+# pass, so the change can be installed and tested through Marketplace.
 #
 # - Only PRs carrying the `test-release` label get a release. A maintainer
 #   applies the label after reviewing the code: the release is published from
-#   this repository and offered to every HACS user with beta versions enabled.
+#   this repository and offered to every Marketplace user with beta versions
+#   enabled.
 # - Version: <manifest base version>-pr<PR number>.<run number>,
 #   e.g. 0.8.0-pr165.12. Each new build replaces the PR's previous release.
 # - Releases are deleted when the PR is closed/merged or the label is removed.
@@ -158,7 +159,7 @@ jobs:
           body="$COMMENT_MARKER
           ### Test release: [\`$TAG\`](https://github.com/$REPO/releases/tag/$TAG)
 
-          Built from $SHA. To install it via HACS: open **xComfort Bridge** in HACS, choose **⋮ → Redownload**, select \`$TAG\` and restart Home Assistant.
+          Built from $SHA. To install it: go to **Settings → Marketplace → xComfort Bridge**, choose **Install another version**, select \`$TAG\` and restart Home Assistant.
 
           This release is deleted automatically when the PR is closed or merged."
           id=$(gh api "repos/$REPO/issues/$PR/comments" --paginate \
