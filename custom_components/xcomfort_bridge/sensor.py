@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
 import logging
 import math
 import time
@@ -17,9 +19,11 @@ from homeassistant.components.sensor import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     CONF_IP_ADDRESS,
+    LIGHT_LUX,
     PERCENTAGE,
     UnitOfEnergy,
     UnitOfPower,
+    UnitOfSpeed,
     UnitOfTemperature,
 )
 from homeassistant.core import HomeAssistant
@@ -40,7 +44,9 @@ from .device_info import (
     get_heating_valve_device_info,
     get_rctouch_device_info,
     get_temperature_sensor_device_info,
+    get_weather_station_device_info,
     temperature_sensor_device_identifier,
+    weather_station_device_identifier,
 )
 from .entity_lifecycle import (
     async_write_state_safely,
@@ -62,6 +68,7 @@ from .xcomfort.devices import (
     Shade,
     TemperatureSensor,
     WaterSensor,
+    WeatherStation,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -215,6 +222,12 @@ def _build_device_sensors(
                 "Adding temperature sensor for temperature input %s", device.name
             )
             sensors.append(XComfortTemperatureInputSensor(hub, device))
+        elif isinstance(device, WeatherStation):
+            _LOGGER.debug("Adding weather sensors for weather station %s", device.name)
+            sensors.extend(
+                XComfortWeatherStationSensor(hub, device, description)
+                for description in WEATHER_STATION_SENSORS
+            )
         elif isinstance(device, Rocker) and device.has_sensors:
             comp = device.bridge._comps.get(device.comp_id)  # noqa: SLF001
             if not comp:
@@ -1676,6 +1689,108 @@ class XComfortTemperatureInputSensor(SensorEntity):
         return self._device.temperature
 
 
+@dataclass(frozen=True, kw_only=True)
+class XComfortWeatherStationSensorEntityDescription(SensorEntityDescription):
+    """Describes a weather station reading."""
+
+    value_fn: Callable[[WeatherStation], float | None]
+
+
+WEATHER_STATION_SENSORS: tuple[XComfortWeatherStationSensorEntityDescription, ...] = (
+    XComfortWeatherStationSensorEntityDescription(
+        key="temperature",
+        name="Temperature",
+        device_class=SensorDeviceClass.TEMPERATURE,
+        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
+        state_class=SensorStateClass.MEASUREMENT,
+        value_fn=lambda station: station.temperature,
+    ),
+    XComfortWeatherStationSensorEntityDescription(
+        key="wind_speed",
+        name="Wind speed",
+        device_class=SensorDeviceClass.WIND_SPEED,
+        native_unit_of_measurement=UnitOfSpeed.METERS_PER_SECOND,
+        state_class=SensorStateClass.MEASUREMENT,
+        value_fn=lambda station: station.wind_speed,
+    ),
+    XComfortWeatherStationSensorEntityDescription(
+        key="illuminance",
+        name="Illuminance",
+        device_class=SensorDeviceClass.ILLUMINANCE,
+        native_unit_of_measurement=LIGHT_LUX,
+        state_class=SensorStateClass.MEASUREMENT,
+        value_fn=lambda station: station.brightness_main,
+    ),
+    XComfortWeatherStationSensorEntityDescription(
+        key="illuminance_left",
+        name="Illuminance left",
+        device_class=SensorDeviceClass.ILLUMINANCE,
+        native_unit_of_measurement=LIGHT_LUX,
+        state_class=SensorStateClass.MEASUREMENT,
+        value_fn=lambda station: station.brightness_left,
+    ),
+    XComfortWeatherStationSensorEntityDescription(
+        key="illuminance_middle",
+        name="Illuminance middle",
+        device_class=SensorDeviceClass.ILLUMINANCE,
+        native_unit_of_measurement=LIGHT_LUX,
+        state_class=SensorStateClass.MEASUREMENT,
+        value_fn=lambda station: station.brightness_middle,
+    ),
+    XComfortWeatherStationSensorEntityDescription(
+        key="illuminance_right",
+        name="Illuminance right",
+        device_class=SensorDeviceClass.ILLUMINANCE,
+        native_unit_of_measurement=LIGHT_LUX,
+        state_class=SensorStateClass.MEASUREMENT,
+        value_fn=lambda station: station.brightness_right,
+    ),
+)
+
+
+class XComfortWeatherStationSensor(SensorEntity):
+    """A reading of an xComfort weather station (CWSA-04/01).
+
+    "Illuminance" is the light sensor the bridge uses as its main
+    brightness (the station's bType setting); left/middle/right expose
+    the three individual light sensors.
+    """
+
+    entity_description: XComfortWeatherStationSensorEntityDescription
+    _attr_has_entity_name = True
+    _attr_should_poll = False
+
+    def __init__(
+        self,
+        hub: XComfortHub,
+        device: WeatherStation,
+        description: XComfortWeatherStationSensorEntityDescription,
+    ) -> None:
+        """Initialise sensor tied to a weather station reading."""
+        self.entity_description = description
+        self.hub = hub
+        self._device = device
+        init_entity_lifecycle(self)
+        self._attr_unique_id = (
+            f"weather_{description.key}_{DOMAIN}_{hub.identifier}-{device.device_id}"
+        )
+        self._attr_device_info = get_weather_station_device_info(hub, device)
+
+    async def async_added_to_hass(self) -> None:
+        """Subscribe to device state so new readings flow to the UI."""
+        await super().async_added_to_hass()
+        mark_entity_added(self)
+        subscribe_observable(self, self._device.state, self._on_state, "device.state")
+
+    def _on_state(self, _state) -> None:
+        async_write_state_safely(self, "device.state")
+
+    @property
+    def native_value(self) -> float | None:
+        """Return the current reading, or None if unknown."""
+        return self.entity_description.value_fn(self._device)
+
+
 def _component_device_identifier(hub: XComfortHub, device) -> str:
     """Return the HA-device identifier of the platform that owns `device`.
 
@@ -1708,6 +1823,8 @@ def _component_device_identifier(hub: XComfortHub, device) -> str:
         return f"water_{DOMAIN}_{hub.identifier}-{device.device_id}"
     if isinstance(device, TemperatureSensor):
         return temperature_sensor_device_identifier(hub, device.comp_id)
+    if isinstance(device, WeatherStation):
+        return weather_station_device_identifier(hub, device.device_id)
     if isinstance(device, Rocker):
         # Pushbuttons / remotes group all rocker channels under one HA
         # device keyed by comp_id (see event.py).
