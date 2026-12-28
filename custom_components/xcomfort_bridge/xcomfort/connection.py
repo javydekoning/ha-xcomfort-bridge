@@ -57,10 +57,16 @@ def hash_password(deviceId, authKey, salt):
 
 
 def _pad_string(value):
-    """Pad string to AES block size."""
-    length = len(value)
-    pad_size = AES.block_size - (length % AES.block_size)
-    return value.ljust(length + pad_size, b"\x00")
+    """Zero-pad to a multiple of the AES block size.
+
+    Input that already fills its last block is returned unchanged. This
+    matches CryptoJS ZeroPadding as used by the Eaton app. The bridge closes
+    the connection when it receives an extra block of zero bytes.
+    """
+    remainder = len(value) % AES.block_size
+    if remainder == 0:
+        return value
+    return value + b"\x00" * (AES.block_size - remainder)
 
 
 def _raise_connection_error(msg):
