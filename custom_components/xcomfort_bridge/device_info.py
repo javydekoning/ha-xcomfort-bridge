@@ -18,6 +18,7 @@ if TYPE_CHECKING:
         RcTouch,
         TemperatureSensor,
         WaterSensor,
+        WeatherStation,
     )
 
 
@@ -139,6 +140,33 @@ def get_temperature_sensor_device_info(
         or f"Temperature Sensor {device.device_id}",
         manufacturer="Eaton",
         model="Temperature Sensor",
+        sw_version=comp_payload.get("versionFW"),
+        hw_version=comp_payload.get("versionHW"),
+        via_device=(DOMAIN, hub.hub_id),
+    )
+
+
+def weather_station_device_identifier(hub: XComfortHub, device_id) -> str:
+    """Return the HA-device identifier of a weather station."""
+    return f"weather_station_{DOMAIN}_{hub.identifier}-{device_id}"
+
+
+def get_weather_station_device_info(
+    hub: XComfortHub, device: WeatherStation
+) -> DeviceInfo:
+    """Return stable device metadata for a weather station."""
+    comp = hub.bridge.comps.get(device.comp_id) if device.comp_id is not None else None
+    comp_payload = comp.payload if comp is not None else {}
+
+    return DeviceInfo(
+        identifiers={
+            (DOMAIN, weather_station_device_identifier(hub, device.device_id))
+        },
+        name=(comp.name if comp is not None else None)
+        or device.name
+        or f"Weather Station {device.device_id}",
+        manufacturer="Eaton",
+        model="Weather Station CWSA-04/01",
         sw_version=comp_payload.get("versionFW"),
         hw_version=comp_payload.get("versionHW"),
         via_device=(DOMAIN, hub.hub_id),

@@ -12,7 +12,11 @@ from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN
-from .device_info import get_motion_sensor_device_info, get_water_sensor_device_info
+from .device_info import (
+    get_motion_sensor_device_info,
+    get_water_sensor_device_info,
+    get_weather_station_device_info,
+)
 from .entity_lifecycle import (
     init_entity_lifecycle,
     mark_entity_added,
@@ -27,6 +31,7 @@ from .xcomfort.devices import (
     MotionSensor,
     Rocker,
     WaterSensor,
+    WeatherStation,
     WindowSensor,
 )
 
@@ -129,6 +134,11 @@ async def async_setup_entry(
             XComfortWaterSensor(hub, device)
             for device in hub.devices
             if isinstance(device, WaterSensor)
+        )
+        sensors.extend(
+            XComfortWeatherStationRainSensor(hub, device)
+            for device in hub.devices
+            if isinstance(device, WeatherStation)
         )
         sensors.extend(_binary_input_sensors(hub))
         async_add_entities(sensors)
@@ -261,6 +271,39 @@ class XComfortWaterSensor(BinarySensorEntity):
         if self._device.last_changed is None:
             return {}
         return {"last_changed_at": self._device.last_changed}
+
+
+class XComfortWeatherStationRainSensor(BinarySensorEntity):
+    """Rain detection of an xComfort weather station (CWSA-04/01)."""
+
+    _attr_has_entity_name = True
+    _attr_name = "Rain"
+    _attr_device_class = BinarySensorDeviceClass.MOISTURE
+
+    def __init__(self, hub: XComfortHub, device: WeatherStation) -> None:
+        """Initialize the rain binary sensor."""
+        super().__init__()
+        self.hub = hub
+        self._device = device
+        self._attr_unique_id = (
+            f"weather_rain_{DOMAIN}_{hub.identifier}-{device.device_id}"
+        )
+        self._attr_device_info = get_weather_station_device_info(hub, device)
+        self._attr_is_on = device.is_raining
+        init_entity_lifecycle(self)
+
+    async def async_added_to_hass(self):
+        """Subscribe to weather station updates."""
+        await super().async_added_to_hass()
+        mark_entity_added(self)
+        subscribe_observable(
+            self, self._device.state, self._state_change, "device.state"
+        )
+
+    def _state_change(self, _state) -> None:
+        """Handle weather station updates."""
+        self._attr_is_on = self._device.is_raining
+        schedule_state_update_safely(self, "device.state")
 
 
 class XComfortBinaryInputSensor(BinarySensorEntity):
