@@ -1,0 +1,29 @@
+---
+# Relays pull request label and close events to "PR test release".
+#
+# GitHub blocks pull_request_target in public repositories by default, so
+# "PR test release" can't listen to these events itself. This workflow runs
+# on plain pull_request, with no permissions and no checkout, and does
+# nothing else. When it completes, "PR test release" starts through
+# workflow_run with a write token and acts on the PR's current state:
+# publish if the PR is open, labeled and green, or delete the PR's test
+# releases if it is closed or no longer labeled.
+name: PR test release trigger
+
+on:
+  pull_request:
+    types: [labeled, unlabeled, closed]
+
+permissions: {}
+
+jobs:
+  relay:
+    name: Relay to PR test release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Record the event
+        env:
+          PR: ${{ github.event.pull_request.number }}
+          ACTION: ${{ github.event.action }}
+        run: |
+          echo "PR #$PR was $ACTION"
