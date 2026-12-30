@@ -36,6 +36,24 @@ From HACS
 4. Restart Home Assistant
 5. Go to _Settings -> Devices & Services -> Add integration -> Eaton xComfort Bridge_
 
+## Connection monitoring
+
+A network outage (for example a switch rebooting during nightly updates) can kill the link to the bridge without either side noticing. The integration checks the link itself:
+
+- When the bridge has sent nothing for the keep-alive interval, Home Assistant sends it a heartbeat. If the bridge doesn't answer within a few seconds, the connection is dropped and set up again.
+- Every command waits for the bridge to confirm it. If no confirmation arrives, the integration reconnects and sends the command again. If the bridge stays unreachable for 30 seconds, the action fails with an error, and the entity keeps its last known state.
+- While the bridge is unreachable, the integration keeps retrying, at most 30 seconds apart.
+
+The keep-alive interval defaults to 30 seconds (the Eaton app uses 74). To change it, go to _Settings -> Devices & Services -> Eaton xComfort Bridge -> Configure -> Connection_.
+
+Connection problems are logged as warnings, so they show up with the default log settings:
+
+```text
+Lost connection to xComfort bridge at 192.168.1.20: no answer to heartbeat, nothing received for 36 s. Reconnecting
+Could not connect to xComfort bridge at 192.168.1.20: Cannot connect to host 192.168.1.20:80 [...]. Retrying, at most 30 s apart, until it is back
+Reconnected to xComfort bridge at 192.168.1.20 after 4 min 12 s
+```
+
 ## Credits
 
 This repo is a (detached) fork of [jankrib/ha-xcomfort-bridge](https://github.com/jankrib/ha-xcomfort-bridge).

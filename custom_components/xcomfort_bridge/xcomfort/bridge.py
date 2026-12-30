@@ -4,13 +4,22 @@ import asyncio
 import contextlib
 from enum import Enum
 import logging
+import time
 
 import aiohttp
 import rx
 
 from .app_info import format_app_info
 from .comp import Comp, CompState  # noqa: F401
-from .connection import InvalidAuth, SecureBridgeConnection, setup_secure_connection
+from .connection import (
+    DEFAULT_KEEPALIVE_INTERVAL_S,
+    AckDeadlineError,
+    AckTimeoutError,
+    CommandRejectedError,
+    InvalidAuth,
+    SecureBridgeConnection,
+    setup_secure_connection,
+)
 from .constants import ClimateMode, ComponentTypes, DeviceTypes, Messages
 from .devices import (
     Appliance,
@@ -35,6 +44,39 @@ from .scene import Scene
 
 _LOGGER = logging.getLogger(__name__)
 
+# Reconnect backoff: retry right after a drop, then after 5 s, doubling up
+# to 30 s while the bridge stays unreachable.
+_RECONNECT_DELAY_MIN_S = 5.0
+_RECONNECT_DELAY_MAX_S = 30.0
+# A connection must stay up this long before the backoff resets. One that
+# drops sooner counts as a failed attempt, so a bridge that accepts the login
+# and then hangs up straight away can't make us reconnect in a tight loop.
+_STABLE_CONNECTION_S = 60.0
+# How long a command may wait for a connection that gets it through,
+# reconnects included, before it fails.
+COMMAND_TIMEOUT_S = 30.0
+
+
+class BridgeUnavailableError(ConnectionError):
+    """Raised when a command can't be delivered because the bridge is unreachable."""
+
+
+def _format_duration(seconds):
+    """Format a duration as e.g. '45 s', '4 min 12 s' or '5 h 3 min'."""
+    seconds = round(seconds)
+    if seconds < 60:
+        return f"{seconds} s"
+    minutes, seconds = divmod(seconds, 60)
+    if minutes < 60:
+        return f"{minutes} min {seconds} s"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours} h {minutes} min"
+
+
+def _describe_error(err):
+    """Return the error message, or its repr when the message is empty."""
+    return str(err) or repr(err)
+
 
 class State(Enum):
     """Bridge state enumeration."""
@@ -54,15 +96,20 @@ class Bridge:
         authkey: str,
         session=None,
         username: str = "default",
+        keepalive_interval: float | None = DEFAULT_KEEPALIVE_INTERVAL_S,
     ):
         """Initialize bridge with IP address, auth key and optional username.
 
         `username` defaults to "default" (device auth code flow); pass a
         named user account to log in as a user-mode account.
+
+        `keepalive_interval` is how many seconds the bridge may stay silent
+        before we send it a heartbeat to check the link. None turns it off.
         """
         self.ip_address = ip_address
         self.authkey = authkey
         self.username = username
+        self.keepalive_interval = keepalive_interval
 
         if session is None:
             session = aiohttp.ClientSession()
@@ -93,6 +140,13 @@ class Bridge:
         self.on_metadata_received = asyncio.Event()
         self.connection = None
         self.connection_subscription = None
+        # True while a connection is up and its message pump runs.
+        self.connected = False
+        # Set, then replaced, whenever `connected` or `state` changes, so
+        # commands waiting for a connection can await the next change.
+        self._connection_changed = asyncio.Event()
+        # Cuts a reconnect delay short: a command is waiting, or we close.
+        self._reconnect_now = asyncio.Event()
 
         # Bridge device information
         self.bridge_id = None
@@ -161,20 +215,44 @@ class Bridge:
         return len(self._scenes)
 
     async def run(self):
-        """Run the bridge main loop."""
+        """Run the bridge main loop.
+
+        Keeps the bridge connected: reconnects whenever the connection drops,
+        with a growing delay while the bridge stays unreachable. Only a
+        rejected login (InvalidAuth) or close() ends the loop.
+        """
         if self.state != State.Uninitialized:
             raise RuntimeError("Run can only be called once at a time")
 
         self.state = State.Initializing
         _LOGGER.info("Starting bridge main loop")
 
+        try:
+            await self._run_connection_loop()
+        finally:
+            # Also on InvalidAuth or cancellation: commands waiting for a
+            # connection must fail now, not at their deadline.
+            self.state = State.Uninitialized
+            self._notify_connection_changed()
+            _LOGGER.info("Bridge main loop stopped")
+
+    def _backoff_delay(self, failed_attempts):
+        """Return the delay before the next connection attempt."""
+        # Cap the exponent: failed_attempts grows for as long as the bridge
+        # stays away, and 5.0 * 2**1024 raises OverflowError.
+        exponent = min(failed_attempts - 1, 16)
+        return min(_RECONNECT_DELAY_MIN_S * 2**exponent, _RECONNECT_DELAY_MAX_S)
+
+    async def _run_connection_loop(self):
+        """Connect, pump until the connection ends, and repeat until closed."""
+        failed_attempts = 0
+        lost_at = None  # time.monotonic() since when we have no connection
+        failure_reported = False  # warned about this outage's connect failures
+
         while self.state != State.Closing:
             try:
                 _LOGGER.debug("Connecting to bridge at %s", self.ip_address)
                 await self._connect()
-                _LOGGER.info("Connected to bridge, starting message pump")
-                await self.connection.pump()
-
             except InvalidAuth:
                 # Credentials will not spontaneously become valid — stop the
                 # loop and let the config entry surface an auth-failed state.
@@ -184,15 +262,155 @@ class Bridge:
                 )
                 self.state = State.Closing
                 raise
-            except (ConnectionError, RuntimeError) as e:
-                _LOGGER.error("Connection error: %r, retrying in 5 seconds", e)
-                await asyncio.sleep(5)
+            except Exception as err:  # noqa: BLE001 - never stop reconnecting
+                if self.state == State.Closing:
+                    break  # close() interrupted the attempt; nothing to report.
+                if lost_at is None:
+                    lost_at = time.monotonic()
+                failed_attempts += 1
+                delay = self._backoff_delay(failed_attempts)
+                self._log_connect_failure(
+                    err, failed_attempts, delay, loudly=not failure_reported
+                )
+                failure_reported = True
+                await self._wait_before_reconnect(delay)
+                continue
 
-            if self.connection_subscription is not None:
+            if self.state == State.Closing:
+                # close() ran while we were connecting.
                 self.connection_subscription.dispose()
+                await self.connection.close()
+                break
 
-        self.state = State.Uninitialized
-        _LOGGER.info("Bridge main loop stopped")
+            if lost_at is not None:
+                _LOGGER.warning(
+                    "Reconnected to xComfort bridge at %s after %s",
+                    self.ip_address,
+                    _format_duration(time.monotonic() - lost_at),
+                )
+            lost_at = None
+            failure_reported = False
+            self._reconnect_now.clear()
+            self._set_connected(True)
+            connected_at = time.monotonic()
+
+            _LOGGER.info("Connected to bridge, starting message pump")
+            try:
+                await self.connection.pump()
+                reason = self.connection.describe_close()
+            except Exception as err:
+                reason = _describe_error(err)
+                if not isinstance(err, (OSError, aiohttp.ClientError)):
+                    _LOGGER.exception("Unexpected error in the bridge message pump")
+            finally:
+                self._set_connected(False)
+                if self.connection_subscription is not None:
+                    self.connection_subscription.dispose()
+
+            if self.state == State.Closing:
+                break
+            lost_at = time.monotonic()
+            self.state = State.Initializing
+            if lost_at - connected_at >= _STABLE_CONNECTION_S:
+                failed_attempts = 0
+                _LOGGER.warning(
+                    "Lost connection to xComfort bridge at %s: %s. Reconnecting",
+                    self.ip_address,
+                    reason,
+                )
+                continue
+
+            # The connection didn't last: back off as for a failed attempt.
+            # (A command waiting to be sent still cuts the delay short.)
+            failed_attempts += 1
+            _LOGGER.warning(
+                "Lost connection to xComfort bridge at %s after only %s: %s. "
+                "Reconnecting",
+                self.ip_address,
+                _format_duration(lost_at - connected_at),
+                reason,
+            )
+            await self._wait_before_reconnect(self._backoff_delay(failed_attempts))
+
+    def _log_connect_failure(self, err, failed_attempts, delay, *, loudly):
+        """Log a failed connection attempt: once per outage loudly, then quietly."""
+        if loudly:
+            _LOGGER.warning(
+                "Could not connect to xComfort bridge at %s: %s. Retrying, "
+                "at most %.0f s apart, until it is back",
+                self.ip_address,
+                _describe_error(err),
+                _RECONNECT_DELAY_MAX_S,
+                # A traceback only helps for errors that aren't plain network trouble.
+                exc_info=not isinstance(err, (OSError, aiohttp.ClientError)),
+            )
+        else:
+            _LOGGER.debug(
+                "Connection attempt %d to %s failed: %r. Next attempt in %.0f s",
+                failed_attempts,
+                self.ip_address,
+                err,
+                delay,
+            )
+
+    async def _wait_before_reconnect(self, delay):
+        """Sleep `delay` seconds, or less if a command is waiting or we close."""
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(delay):
+                await self._reconnect_now.wait()
+        self._reconnect_now.clear()
+
+    def _set_connected(self, connected):
+        """Record whether a connection is up and wake waiting commands."""
+        self.connected = connected
+        self._notify_connection_changed()
+
+    def _notify_connection_changed(self):
+        """Wake everyone waiting in _wait_for_connection."""
+        self._connection_changed.set()
+        self._connection_changed = asyncio.Event()
+
+    async def _wait_for_connection(self, deadline, description, *, cut_backoff):
+        """Return a live connection, waiting for a reconnect if needed.
+
+        `deadline` is in event-loop time. Raises BridgeUnavailableError if no
+        connection is up by then, or the bridge is closed. With `cut_backoff`,
+        a pending reconnect delay is cut short, once: a command that keeps
+        cutting it would defeat the backoff for a bridge that keeps hanging up.
+        """
+        while True:
+            if self.state in (State.Closing, State.Uninitialized):
+                raise BridgeUnavailableError(
+                    f"Could not send {description}: the connection to the "
+                    "xComfort bridge is closed"
+                )
+            connection = self.connection
+            if self.connected and connection is not None and connection.is_alive:
+                return connection
+
+            if cut_backoff:
+                self._reconnect_now.set()
+                cut_backoff = False
+            changed = self._connection_changed
+            try:
+                async with asyncio.timeout_at(deadline):
+                    await changed.wait()
+            except TimeoutError:
+                message = (
+                    f"Could not send {description}: no connection to the xComfort "
+                    f"bridge at {self.ip_address} for {COMMAND_TIMEOUT_S:.0f} s"
+                )
+                # Debug only: Home Assistant logs the failed action itself.
+                _LOGGER.debug(message)
+                raise BridgeUnavailableError(message) from None
+
+    def _describe_command(self, message_type, message):
+        """Describe a command for log messages, naming the device if known."""
+        device_id = message.get("deviceId") if isinstance(message, dict) else None
+        device = self._devices.get(device_id)
+        if device is not None:
+            return f"{message_type.name} for '{device.name}' (device {device_id})"
+        return f"{message_type.name} {message}"
 
     async def switch_device(self, device_id, message):
         """Switch a device on/off."""
@@ -209,9 +427,59 @@ class Bridge:
         await self.send_message(Messages.ACTION_SLIDE_DEVICE, payload)
 
     async def send_message(self, message_type: Messages, message):
-        """Send a message to the bridge."""
+        """Send a message to the bridge and wait until the bridge ACKs it.
+
+        A missing ACK means the link is dead, even though writing to it
+        worked: drop the connection and send again once the run loop has
+        reconnected. Raises BridgeUnavailableError when no connection gets
+        the message through within COMMAND_TIMEOUT_S. A NACK is logged, not
+        raised.
+        """
         _LOGGER.debug("Sending message type %s: %s", message_type.name, message)
-        await self.connection.send_message(message_type, message)
+        description = self._describe_command(message_type, message)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + COMMAND_TIMEOUT_S
+        retried = False
+        while True:
+            connection = await self._wait_for_connection(
+                deadline, description, cut_backoff=not retried
+            )
+            try:
+                await connection.send_message_acked(
+                    message_type, message, max_wait=deadline - loop.time()
+                )
+            except CommandRejectedError as err:
+                _LOGGER.warning("xComfort bridge rejected %s: %s", description, err)
+                return
+            except AckDeadlineError as err:
+                # The bridge is alive, just slow: keep the connection.
+                message = (
+                    f"Could not send {description}: the xComfort bridge did not "
+                    f"confirm it within {COMMAND_TIMEOUT_S:.0f} s ({err})"
+                )
+                _LOGGER.debug(message)
+                raise BridgeUnavailableError(message) from err
+            except AckTimeoutError as err:
+                # The run loop logs this reason when it sees the connection end.
+                connection.abort(f"{description} was not acknowledged ({err})")
+            except OSError as err:
+                # Make sure _wait_for_connection waits for a new connection
+                # instead of handing this one straight back.
+                connection.abort(f"sending {description} failed: {err!r}")
+                _LOGGER.debug(
+                    "Connection closed while sending %s (%r). Sending again "
+                    "after reconnecting",
+                    description,
+                    err,
+                )
+            else:
+                if retried:
+                    _LOGGER.warning(
+                        "Delivered %s after reconnecting to the xComfort bridge",
+                        description,
+                    )
+                return
+            retried = True
 
     def _add_comp(self, comp):
         """Add a component to the bridge."""
@@ -659,7 +927,8 @@ class Bridge:
     def _handle_SET_ALL_DATA(self, payload):
         """Handle initial data setup."""
         if "lastItem" in payload:
-            self.state = State.Ready
+            if self.state != State.Closing:
+                self.state = State.Ready
             self.on_initialized.set()
             _LOGGER.info("Bridge initialization complete - all data loaded")
             _LOGGER.info(
@@ -920,7 +1189,11 @@ class Bridge:
         """Establish connection to bridge."""
         _LOGGER.debug("Setting up secure connection to bridge")
         self.connection = await setup_secure_connection(
-            self._session, self.ip_address, self.authkey, self.username
+            self._session,
+            self.ip_address,
+            self.authkey,
+            self.username,
+            keepalive_interval=self.keepalive_interval,
         )
         self.connection_subscription = self.connection.messages.subscribe(
             self._onMessage
@@ -937,6 +1210,9 @@ class Bridge:
         self.state = State.Closing
         self.on_initialized.clear()
         self.on_metadata_received.clear()
+        # Stop a pending reconnect delay and fail waiting commands now.
+        self._reconnect_now.set()
+        self._notify_connection_changed()
 
         if isinstance(self.connection, SecureBridgeConnection):
             self.connection_subscription.dispose()

@@ -45,6 +45,9 @@ class Messages(IntEnum):
     NACK = 0
     ACK = 1
     HEARTBEAT = 2
+    # Bridge asks for more time before it ACKs. The app checks for a bare 3
+    # and then waits up to 30 s instead of 3 s.
+    WAIT4ACK = 3
 
     # --- Connection / secure channel / auth ---
     CONNECTION_START = 10
