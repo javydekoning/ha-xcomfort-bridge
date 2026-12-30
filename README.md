@@ -1,5 +1,13 @@
 # xcomfort-bridge-hass
 
+<div align="center">
+
+[![MegaLinter](https://img.shields.io/github/actions/workflow/status/javydekoning/ha-xcomfort-bridge/.github/workflows/mega-linter.yml?branch=main&style=flat&logo=GitHub&logoColor=white&label=Linter)](https://github.com/javydekoning/ha-xcomfort-bridge/actions/workflows/mega-linter.yml?query=branch%3Amain)
+[![RuffLinter](https://img.shields.io/github/actions/workflow/status/javydekoning/ha-xcomfort-bridge/.github/workflows/ruff-linter.yml?branch=main&style=flat&logo=GitHub&logoColor=white&label=Ruff)](https://github.com/javydekoning/ha-xcomfort-bridge/actions/workflows/ruff-linter.yml?query=branch%3Amain)
+[![Hassfest](https://img.shields.io/github/actions/workflow/status/javydekoning/ha-xcomfort-bridge/.github/workflows/hassfest.yml?branch=main&style=flat&logo=GitHub&logoColor=white&label=Hassfest)](https://github.com/javydekoning/ha-xcomfort-bridge/actions/workflows/hassfest.yml?query=branch%3Amain)
+
+</div>
+
 Eaton xComfort integration with Home Assistant. Note that you need the **xComfort Bridge** for this to work.
 
 ## Device Compatibility
