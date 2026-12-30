@@ -10,17 +10,25 @@
 #   e.g. 0.8.0-pr165.12. Each new build replaces the PR's previous release.
 # - Releases are deleted when the PR is closed/merged or the label is removed.
 #
-# Security: this runs with a write token (workflow_run / pull_request_target),
-# so it must never execute code from the PR. It only checks out the PR to
-# edit manifest.json with jq and push a tag.
+# Triggers: only workflow_run. CI completing can publish a release. Label and
+# close events arrive through "PR test release trigger" (a no-permission
+# pull_request workflow), because GitHub blocks pull_request_target in public
+# repositories by default. Every run acts on the PR's current state, not on
+# the event that started it.
+#
+# Security: this runs with a write token, so it must never execute code from
+# the PR. It only checks out the PR to edit manifest.json with jq and push a
+# tag.
 name: PR test release
 
 on:
   workflow_run:
-    workflows: ["Validate with hassfest", "MegaLinter", "RuffLinter"]
+    workflows:
+      - "Validate with hassfest"
+      - "MegaLinter"
+      - "RuffLinter"
+      - "PR test release trigger"
     types: [completed]
-  pull_request_target:
-    types: [labeled, unlabeled, closed]
 
 permissions:
   contents: write
@@ -33,20 +41,20 @@ env:
   MANIFEST: custom_components/xcomfort_bridge/manifest.json
   COMMENT_MARKER: "<!-- pr-test-release -->"
 
-concurrency:
-  group: pr-test-release
-  cancel-in-progress: false
-
 jobs:
   release:
     name: Publish test release
     if: >-
-      (github.event_name == 'workflow_run'
-        && github.event.workflow_run.event == 'pull_request'
-        && github.event.workflow_run.conclusion == 'success')
-      || (github.event_name == 'pull_request_target'
-        && github.event.action == 'labeled'
-        && github.event.label.name == 'test-release')
+      github.event.workflow_run.event == 'pull_request'
+      && github.event.workflow_run.conclusion == 'success'
+    # Several workflow_run events fire per commit. Serialize them per commit
+    # so the "already released" check holds. Job-level, so runs whose jobs
+    # are skipped (e.g. CI on main) don't hold a slot or displace a pending
+    # run. A displaced pending run for the same commit is equivalent to the
+    # one that replaced it.
+    concurrency:
+      group: pr-test-release-${{ github.event.workflow_run.head_sha }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     steps:
       - name: Check PR eligibility
@@ -54,20 +62,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          EVENT: ${{ github.event_name }}
           WORKFLOW_RUN_SHA: ${{ github.event.workflow_run.head_sha }}
-          PR_TARGET_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
           skip() { echo "$1; skipping."; echo "eligible=false" >> "$GITHUB_OUTPUT"; exit 0; }
 
-          if [ "$EVENT" = workflow_run ]; then
-            # workflow_run.pull_requests is empty for fork PRs; look the PR up by head SHA.
-            pr=$(gh pr list --repo "$REPO" --state open --limit 100 --json number,headRefOid \
-              --jq "map(select(.headRefOid == \"$WORKFLOW_RUN_SHA\")) | .[0].number // empty")
-          else
-            pr="$PR_TARGET_NUMBER"
-          fi
+          # workflow_run.pull_requests is empty for fork PRs; look the PR up by head SHA.
+          pr=$(gh pr list --repo "$REPO" --state open --limit 100 --json number,headRefOid \
+            --jq "map(select(.headRefOid == \"$WORKFLOW_RUN_SHA\")) | .[0].number // empty")
           [ -n "$pr" ] || skip "No open PR has $WORKFLOW_RUN_SHA as head"
 
           info=$(gh pr view "$pr" --repo "$REPO" --json headRefOid,labels,state)
@@ -172,22 +174,30 @@ jobs:
 
   cleanup:
     name: Delete test releases
-    if: >-
-      github.event_name == 'pull_request_target'
-      && (github.event.action == 'closed'
-        || (github.event.action == 'unlabeled' && github.event.label.name == 'test-release'))
+    # The relay doesn't say which event it relayed, so check every test
+    # release: delete those whose PR is closed or no longer labeled.
+    if: github.event.workflow_run.name == 'PR test release trigger'
+    # Any pending cleanup checks every release, so dropping a displaced one
+    # loses nothing.
+    concurrency:
+      group: pr-test-release-cleanup
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     steps:
-      - name: Delete this PR's test releases and tags
+      - name: Delete test releases of closed or unlabeled PRs
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
-          PR: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          gh release list --repo "$REPO" --limit 200 --json tagName \
-            --jq ".[].tagName | select(test(\"-pr${PR}\\\\.[0-9]+$\"))" \
-            | while read -r tag; do
-                echo "Deleting $tag"
+          gh release list --repo "$REPO" --limit 200 --json tagName --jq '.[].tagName' \
+            | sed -nE 's/^v.*-pr([0-9]+)\.[0-9]+$/\1 &/p' \
+            | while read -r pr tag; do
+                info=$(gh pr view "$pr" --repo "$REPO" --json state,labels)
+                if [ "$(jq -r .state <<<"$info")" = OPEN ] \
+                  && jq -e --arg l "$LABEL" 'any(.labels[]; .name == $l)' <<<"$info" >/dev/null; then
+                  continue
+                fi
+                echo "Deleting $tag: PR #$pr is closed or no longer has the '$LABEL' label"
                 gh release delete "$tag" --repo "$REPO" --cleanup-tag --yes
               done
