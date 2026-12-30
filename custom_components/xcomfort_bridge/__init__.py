@@ -15,9 +15,12 @@ from .const import (
     AUTH_MODE_USER,
     CONF_AUTH_KEY,
     CONF_AUTH_MODE,
+    CONF_CONNECTION_SECTION,
     CONF_IDENTIFIER,
+    CONF_KEEPALIVE_INTERVAL,
     CONF_USERNAME,
     DEFAULT_DEVICE_USERNAME,
+    DEFAULT_KEEPALIVE_INTERVAL,
     DOMAIN,
 )
 from .hub import XComfortHub
@@ -67,6 +70,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     else:
         username = DEFAULT_DEVICE_USERNAME
 
+    keepalive_interval = entry.options.get(CONF_CONNECTION_SECTION, {}).get(
+        CONF_KEEPALIVE_INTERVAL, DEFAULT_KEEPALIVE_INTERVAL
+    )
+
     hub = XComfortHub(
         hass,
         identifier=identifier,
@@ -74,6 +81,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         auth_key=auth_key,
         entry=entry,
         username=username,
+        keepalive_interval=keepalive_interval,
     )
     hass.data[DOMAIN][entry.entry_id] = hub
 
@@ -86,12 +94,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # Wait for either the bridge to report ready or run() to fail. Racing
     # the two lets us surface an auth rejection as a typed HA exception
-    # instead of hanging on the init event forever.
+    # instead of hanging on the init event forever. Metadata arriving first
+    # doesn't count as ready, so it isn't part of this race.
     init_waiter = asyncio.create_task(hub.bridge.wait_for_initialization())
     metadata_waiter = asyncio.create_task(hub.bridge.on_metadata_received.wait())
     try:
-        done, pending = await asyncio.wait(
-            {init_waiter, metadata_waiter, run_task},
+        done, _ = await asyncio.wait(
+            {init_waiter, run_task},
             timeout=_SETUP_TIMEOUT_S,
             return_when=asyncio.FIRST_COMPLETED,
         )
@@ -106,6 +115,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if run_task in done:
         init_waiter.cancel()
         metadata_waiter.cancel()
+        await hub.stop()
+        hass.data[DOMAIN].pop(entry.entry_id, None)
         exc = run_task.exception()
         if isinstance(exc, InvalidAuth):
             raise ConfigEntryAuthFailed("Bridge rejected auth key") from exc
@@ -113,37 +124,38 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             f"Bridge run loop stopped during setup: {exc!r}"
         ) from exc
 
+    if not init_waiter.done():
+        init_waiter.cancel()
+
+    # If timeout elapsed with neither event nor failure, the bridge is
+    # unreachable or stalled — HA should retry setup with backoff. The run
+    # loop would keep retrying on its own, so stop it and its session first.
+    if not hub.bridge.on_initialized.is_set():
+        metadata_waiter.cancel()
+        await hub.stop()
+        hass.data[DOMAIN].pop(entry.entry_id, None)
+        raise ConfigEntryNotReady(
+            f"Bridge at {ip} did not become ready within {_SETUP_TIMEOUT_S:.0f}s"
+        )
+
     # Ready path: init event fired. Give SET_BRIDGE_DATA a brief head start
     # so bridge metadata is populated before we register the HA device. The
     # metadata waiter is already running; it typically completes within a
     # few hundred ms of init. If it doesn't, we proceed with whatever we
     # have — the device registry entry will be updated later when the
     # metadata eventually arrives.
-    if not init_waiter.done():
-        init_waiter.cancel()
     if not metadata_waiter.done():
         try:
-            await asyncio.wait_for(
-                asyncio.shield(hub.bridge.on_metadata_received.wait()), timeout=2.0
-            )
-        except TimeoutError:
+            _, still_pending = await asyncio.wait({metadata_waiter}, timeout=2.0)
+        except BaseException:
+            metadata_waiter.cancel()
+            raise
+        if still_pending:
+            metadata_waiter.cancel()
             _LOGGER.debug(
                 "Bridge metadata (SET_BRIDGE_DATA) not received within 2s; "
                 "continuing setup, will update device registry when it arrives"
             )
-
-    # Pending must still be awaited/cancelled so we don't leak tasks.
-    for task in pending:
-        if task is run_task:
-            continue  # keep the long-lived run loop going
-        task.cancel()
-
-    # If timeout elapsed with neither event nor failure, the bridge is
-    # unreachable or stalled — HA should retry setup with backoff.
-    if not hub.bridge.on_initialized.is_set():
-        raise ConfigEntryNotReady(
-            f"Bridge at {ip} did not become ready within {_SETUP_TIMEOUT_S:.0f}s"
-        )
 
     _LOGGER.info(
         "Hub info - ID: %s, Name: %s, Model: %s, FW: %s",

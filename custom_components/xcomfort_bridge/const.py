@@ -13,6 +13,15 @@ CONF_ADD_HEATER_POWER_SENSORS = "add_heater_power_sensors"
 CONF_ADD_LIGHT_POWER_SENSORS = "add_light_power_sensors"
 CONF_ADD_APPLIANCE_POWER_SENSORS = "add_appliance_power_sensors"
 
+# Connection options. After this many seconds without traffic from the
+# bridge we send a heartbeat; no answer means the link is dead and we
+# reconnect. The Eaton app uses 74 s.
+CONF_CONNECTION_SECTION = "connection"
+CONF_KEEPALIVE_INTERVAL = "keepalive_interval"
+DEFAULT_KEEPALIVE_INTERVAL = 30
+MIN_KEEPALIVE_INTERVAL = 5
+MAX_KEEPALIVE_INTERVAL = 300
+
 # Authentication mode selection. The bridge supports two equivalent login
 # flavours over the same AUTH_LOGIN (msg 30) message — only the `username`
 # field and the secret-entry UX differ:

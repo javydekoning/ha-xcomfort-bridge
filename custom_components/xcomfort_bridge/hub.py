@@ -8,9 +8,11 @@ from typing import TypeVar
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 
-from .const import DOMAIN
-from .xcomfort.bridge import Bridge
+from .const import DEFAULT_KEEPALIVE_INTERVAL, DOMAIN
+from .xcomfort.bridge import Bridge, BridgeUnavailableError
+from .xcomfort.constants import Messages
 from .xcomfort.devices import (
     Appliance,
     DoorSensor,
@@ -29,6 +31,23 @@ _LOGGER = logging.getLogger(__name__)
 _T = TypeVar("_T")
 
 
+class HassBridge(Bridge):
+    """Bridge that reports undeliverable commands as HomeAssistantError.
+
+    Every entity command goes through send_message. Raising a
+    HomeAssistantError makes the action fail with a readable message (in the
+    UI and in automation traces) instead of an unexpected-error traceback,
+    and keeps entities from showing a state the bridge never got.
+    """
+
+    async def send_message(self, message_type: Messages, message) -> None:
+        """Send a message, translating BridgeUnavailableError."""
+        try:
+            await super().send_message(message_type, message)
+        except BridgeUnavailableError as err:
+            raise HomeAssistantError(str(err)) from err
+
+
 """Wrapper class over bridge library to emulate hub."""
 
 
@@ -43,9 +62,12 @@ class XComfortHub:
         auth_key: str,
         entry: ConfigEntry,
         username: str = "default",
+        keepalive_interval: float = DEFAULT_KEEPALIVE_INTERVAL,
     ):
         """Initialize underlying bridge."""
-        bridge = Bridge(ip, auth_key, username=username)
+        bridge = HassBridge(
+            ip, auth_key, username=username, keepalive_interval=keepalive_interval
+        )
         self.hass = hass
         self.bridge = bridge
         self.identifier = identifier

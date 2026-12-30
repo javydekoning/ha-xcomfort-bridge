@@ -59,6 +59,16 @@
               "add_light_power_sensors": "Add power/energy sensors for lights",
               "add_appliance_power_sensors": "Add power/energy sensors for appliances"
             }
+          },
+          "connection": {
+            "name": "Connection",
+            "description": "How Home Assistant checks that its connection to the bridge is still alive.",
+            "data": {
+              "keepalive_interval": "Keep-alive interval"
+            },
+            "data_description": {
+              "keepalive_interval": "When the bridge has sent nothing for this many seconds, Home Assistant sends it a heartbeat. If the bridge doesn't answer within a few seconds, the connection is dropped and set up again. Lower values notice a dead connection sooner. The Eaton app uses 74 seconds."
+            }
           }
         }
       }

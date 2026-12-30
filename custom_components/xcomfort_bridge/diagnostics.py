@@ -133,6 +133,8 @@ async def async_get_config_entry_diagnostics(
         "bridge_model": hub.bridge_model,
         "firmware_version": hub.firmware_version,
         "state": getattr(bridge.state, "name", str(bridge.state)),
+        "connected": bridge.connected,
+        "keepalive_interval": bridge.keepalive_interval,
         "on_initialized": bridge.on_initialized.is_set(),
         "on_metadata_received": bridge.on_metadata_received.is_set(),
         "home_scene_ids": list(bridge.home_scene_ids),

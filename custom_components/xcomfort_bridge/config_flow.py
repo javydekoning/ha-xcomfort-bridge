@@ -11,6 +11,9 @@ from homeassistant.data_entry_flow import section
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.device_registry import format_mac
 from homeassistant.helpers.selector import (
+    NumberSelector,
+    NumberSelectorConfig,
+    NumberSelectorMode,
     TextSelector,
     TextSelectorConfig,
     TextSelectorType,
@@ -26,12 +29,17 @@ from .const import (
     CONF_ADD_ROOM_POWER_SENSORS,
     CONF_AUTH_KEY,
     CONF_AUTH_MODE,
+    CONF_CONNECTION_SECTION,
     CONF_IDENTIFIER,
+    CONF_KEEPALIVE_INTERVAL,
     CONF_MAC,
     CONF_POWER_ENERGY_SECTION,
     CONF_USERNAME,
     DEFAULT_DEVICE_USERNAME,
+    DEFAULT_KEEPALIVE_INTERVAL,
     DOMAIN,
+    MAX_KEEPALIVE_INTERVAL,
+    MIN_KEEPALIVE_INTERVAL,
 )
 from .xcomfort.connection import InvalidAuth, setup_secure_connection
 
@@ -300,11 +308,19 @@ class XComfortBridgeOptionsFlowHandler(config_entries.OptionsFlowWithReload):
             options[CONF_POWER_ENERGY_SECTION] = _filter_power_section_options(
                 section_options
             )
+            connection_options = dict(options.get(CONF_CONNECTION_SECTION, {}))
+            connection_options.update(user_input.get(CONF_CONNECTION_SECTION, {}))
+            options[CONF_CONNECTION_SECTION] = _filter_connection_section_options(
+                connection_options
+            )
             return self.async_create_entry(title="", data=options)
 
         options = self._config_entry.options
         section_options = _filter_power_section_options(
             options.get(CONF_POWER_ENERGY_SECTION, {})
+        )
+        connection_options = _filter_connection_section_options(
+            options.get(CONF_CONNECTION_SECTION, {})
         )
         data_schema = vol.Schema(
             {
@@ -342,6 +358,30 @@ class XComfortBridgeOptionsFlowHandler(config_entries.OptionsFlowWithReload):
                     ),
                     {"collapsed": False},
                 ),
+                vol.Optional(
+                    CONF_CONNECTION_SECTION,
+                    default=connection_options,
+                ): section(
+                    vol.Schema(
+                        {
+                            vol.Optional(
+                                CONF_KEEPALIVE_INTERVAL,
+                                default=connection_options.get(
+                                    CONF_KEEPALIVE_INTERVAL, DEFAULT_KEEPALIVE_INTERVAL
+                                ),
+                            ): NumberSelector(
+                                NumberSelectorConfig(
+                                    min=MIN_KEEPALIVE_INTERVAL,
+                                    max=MAX_KEEPALIVE_INTERVAL,
+                                    step=1,
+                                    unit_of_measurement="s",
+                                    mode=NumberSelectorMode.BOX,
+                                )
+                            ),
+                        }
+                    ),
+                    {"collapsed": True},
+                ),
             }
         )
 
@@ -359,3 +399,17 @@ def _filter_power_section_options(options: dict[str, Any]) -> dict[str, Any]:
         CONF_ADD_APPLIANCE_POWER_SENSORS,
     }
     return {key: value for key, value in options.items() if key in allowed_keys}
+
+
+def _filter_connection_section_options(options: dict[str, Any]) -> dict[str, Any]:
+    """Return the supported connection options, keep-alive as whole seconds."""
+    if not isinstance(options, dict):
+        return {}
+    result: dict[str, Any] = {}
+    interval = options.get(CONF_KEEPALIVE_INTERVAL)
+    if interval is not None:
+        # The number selector returns a float; store whole seconds.
+        result[CONF_KEEPALIVE_INTERVAL] = min(
+            max(int(interval), MIN_KEEPALIVE_INTERVAL), MAX_KEEPALIVE_INTERVAL
+        )
+    return result
